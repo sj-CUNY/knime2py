@@ -200,40 +200,50 @@ def generate_py_body(node_id: str, node_dir: Optional[str], out_ports: List[str]
         lines.append(f"csv_path = Path(r\"{settings.path}\")")
     else:
         lines.append("# WARNING: CSV path not found in settings.xml. Please set manually:")
-        lines.append("csv_path = Path('path/to/input.csv')")
+        lines.append("csv_path = Path(‘path/to/input.csv’)")
 
     # ---- Build read_csv kwargs ----
-    # sep / quote / encoding
     sep_arg    = repr(settings.sep if settings.sep is not None else ",")
-    quote_arg  = repr(settings.quotechar if settings.quotechar is not None else '"')
+    quote_arg  = repr(settings.quotechar if settings.quotechar is not None else ‘"’)
     enc_arg    = repr(settings.encoding if settings.encoding else "utf-8")
 
-    # header: pandas expects 0 (row index) when file has a header, else None
     header_has = True if settings.header is None else bool(settings.header)
     header_arg = "0" if header_has else "None"
 
-    # escapechar: omit when it equals quotechar to avoid C-engine EOF-in-string errors
     esc_kw = ""
     if settings.escapechar is not None:
         if settings.quotechar is not None and settings.escapechar == settings.quotechar:
             lines.append("# Note: escapechar equals quotechar; omitting escapechar and relying on double-quoted escapes.")
-            # Optional: if you still see quoting errors, uncomment to force python engine:
-            # engine_kw = ", engine='python'"
-            # but we keep engine default to preserve performance/compat
         else:
             esc_kw = f", escapechar={repr(settings.escapechar)}"
 
-    # Always treat blanks as NA; keep pandas defaults; trim spaces after delimiters
-    na_kw = ", na_values=['', ' '], keep_default_na=True, skipinitialspace=True"
+    na_kw = ", na_values=[‘’, ‘ ‘], keep_default_na=True, skipinitialspace=True, low_memory=False"
 
-    # Read WITHOUT dtype=... (we’ll coerce below)
-    lines.append(
-        f"df = pd.read_csv(csv_path, sep={sep_arg}, quotechar={quote_arg}, header={header_arg}, "
-        f"encoding={enc_arg}{esc_kw}{na_kw})"
-    )
+    # Directory mode: read all CSVs from folder and concatenate
+    lines.append("_read_kwargs = dict(")
+    lines.append(f"    sep={sep_arg}, quotechar={quote_arg}, header={header_arg},")
+    lines.append(f"    encoding={enc_arg}{esc_kw},")
+    lines.append("    na_values=[‘’, ‘ ‘], keep_default_na=True, skipinitialspace=True, low_memory=False")
+    lines.append(")")
+    lines.append("if csv_path.is_dir():")
+    lines.append("    import glob as _glob")
+    lines.append("    _csv_files = sorted(csv_path.glob(‘**/*.csv’))")
+    lines.append("    if not _csv_files:")
+    lines.append("        raise FileNotFoundError(f’No CSV files found in directory: {csv_path}’)")
+    lines.append("    df = pd.concat([pd.read_csv(f, **_read_kwargs) for f in _csv_files], ignore_index=True)")
+    lines.append("else:")
+    lines.append("    df = pd.read_csv(csv_path, **_read_kwargs)")
 
-    # Post-parse dtype coercion (mirrors KNIME table spec intent, but robust to stray spaces)
-    lines.append("_pd_dtypes = " + repr(settings.pandas_dtypes or {}))
+    # Normalize column names: strip embedded newlines/KNIME encoding artifacts
+    lines.append("import re as _re_col")
+    lines.append("df.columns = [_re_col.sub(r’[ \\t\\r\\n]+’, ‘ ‘, c).strip() for c in df.columns]")
+
+    # Clean %%00010 artifacts from dtype keys too
+    _clean_dtypes = {
+        k.replace("%%00010", " ").replace("%%00009", " ").replace("%%00000", "").strip(): v
+        for k, v in (settings.pandas_dtypes or {}).items()
+    }
+    lines.append("_pd_dtypes = " + repr(_clean_dtypes))
     lines.append("for _col, _dt in _pd_dtypes.items():")
     lines.append("    if _col not in df.columns:")
     lines.append("        continue")

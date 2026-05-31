@@ -476,20 +476,39 @@ def write_workbook_py(
 
     if imports:
         lines.extend(imports)
-        lines.append("")
+    # Always include argparse for parametrized entry point
+    if "import argparse" not in (imports or []):
+        lines.append("import argparse")
+    lines.append("")
+    lines.append("")
 
-    lines.append("# Simple shared context to pass tabular data between sections (for debugging)")
-    lines.append("context = {}  # e.g., {'<node_id>:<port>': df}")
+    # Wrap everything in main() so paths can be parametrized
+    lines.append("def main() -> None:")
+    lines.append("    context = {}  # e.g., {'<node_id>:<port>': df}")
     lines.append("")
 
     for b in blocks:
-        lines.extend(_banner_lines(b))
+        banner = _banner_lines(b)
+        lines.extend("    " + l if l.strip() else l for l in banner)
         if not b.code_lines:
-            lines.append((b.indent_prefix or "") + "# TODO: implement this node")
-            lines.append((b.indent_prefix or "") + "pass")
+            lines.append("    # TODO: implement this node")
+            lines.append("    pass")
         else:
-            lines.extend(b.code_lines)
+            lines.extend("    " + l if l.strip() else l for l in b.code_lines)
         lines.append("")
+
+    lines += [
+        "",
+        "if __name__ == '__main__':",
+        "    parser = argparse.ArgumentParser(",
+        f"        description='KNIME workflow: {g.workflow_id}'",
+        "    )",
+        "    parser.add_argument('--input',  help='Override input file/folder path')",
+        "    parser.add_argument('--output', help='Override output file path')",
+        "    args = parser.parse_args()",
+        "    main()",
+        "",
+    ]
 
     fp.write_text("\n".join(lines), encoding="utf-8")
     return fp

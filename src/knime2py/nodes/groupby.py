@@ -95,6 +95,30 @@ def parse_groupby_settings(node_dir: Optional[Path]) -> GroupBySettings:
         include_missing = _bool(missing[idx], False) if idx < len(missing) else False
         aggregations.append(Aggregation(column=column, method=method, include_missing=include_missing))
 
+    # Also parse dataTypeAggregators — applies a method to all columns of a given dtype.
+    # KNIME uses this when no explicit per-column aggregations are set.
+    # We store them as Aggregation entries with column="__dtype__:<cell_class>" so
+    # the emitter can expand them at runtime against actual dataframe columns.
+    if not aggregations:
+        dtype_agg_el = first_el(model, "./*[local-name()='config' and @key='dataTypeAggregators']")
+        if dtype_agg_el is not None:
+            for child in dtype_agg_el:
+                if not hasattr(child, 'tag'):
+                    continue
+                tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+                if tag != 'config':
+                    continue
+                cell_class = first(child, "./*[local-name()='config' and @key='dataType']"
+                                          "/*[local-name()='entry' and @key='cell_class']/@value") or ""
+                method = first(child, "./*[local-name()='entry' and @key='aggregationMethod']/@value") or "Count"
+                incl_missing = _bool(first(child, "./*[local-name()='entry' and @key='inclMissingVals']/@value"), False)
+                if cell_class:
+                    aggregations.append(Aggregation(
+                        column=f"__dtype__:{cell_class}",
+                        method=method,
+                        include_missing=incl_missing,
+                    ))
+
     return GroupBySettings(
         group_cols=group_cols,
         aggregations=aggregations,
@@ -179,21 +203,38 @@ def _emit_groupby_code(settings: GroupBySettings) -> List[str]:
         "        [_group_cols]",
         "    )",
         "else:",
+        "    # Map KNIME cell_class -> pandas dtype check",
+        "    _DTYPE_MAP = {",
+        "        'org.knime.core.data.def.IntCell':    lambda s: pd.api.types.is_integer_dtype(s),",
+        "        'org.knime.core.data.def.LongCell':   lambda s: pd.api.types.is_integer_dtype(s),",
+        "        'org.knime.core.data.def.DoubleCell': lambda s: pd.api.types.is_float_dtype(s),",
+        "        'org.knime.core.data.def.StringCell': lambda s: pd.api.types.is_string_dtype(s) or s.dtype == object,",
+        "    }",
         "    _named_aggs = {}",
         "    for _agg in _aggregations:",
         "        _col = _agg.get('column')",
-        "        if _col not in df.columns:",
-        "            continue",
         "        _method = _agg.get('method') or 'Count'",
         "        _func = _gb_method_name(_method)",
-        "        _out = _gb_output_name(_method, _col)",
-        "        if _out in _named_aggs:",
-        "            _suffix = 2",
-        "            _base = _out",
-        "            while _out in _named_aggs:",
-        "                _out = f'{_base} #{_suffix}'",
-        "                _suffix += 1",
-        "        _named_aggs[_out] = (_col, _func)",
+        "        # dataTypeAggregator: expand to all matching columns",
+        "        if isinstance(_col, str) and _col.startswith('__dtype__:'):",
+        "            _cell_class = _col.split(':', 1)[1]",
+        "            _type_check = _DTYPE_MAP.get(_cell_class, lambda s: pd.api.types.is_numeric_dtype(s))",
+        "            _expand_cols = [c for c in df.columns if c not in _group_cols and _type_check(df[c])]",
+        "            for _ec in _expand_cols:",
+        "                _out = _gb_output_name(_method, _ec)",
+        "                if _out not in _named_aggs:",
+        "                    _named_aggs[_out] = (_ec, _func)",
+        "        else:",
+        "            if _col not in df.columns:",
+        "                continue",
+        "            _out = _gb_output_name(_method, _col)",
+        "            if _out in _named_aggs:",
+        "                _suffix = 2",
+        "                _base = _out",
+        "                while _out in _named_aggs:",
+        "                    _out = f'{_base} #{_suffix}'",
+        "                    _suffix += 1",
+        "            _named_aggs[_out] = (_col, _func)",
         "    if _named_aggs:",
         "        out_df = df.groupby(_group_cols, dropna=False, sort=not _retain_order).agg(**_named_aggs).reset_index()",
         "    else:",

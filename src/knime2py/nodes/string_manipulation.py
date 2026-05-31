@@ -48,6 +48,8 @@ class StringManipSettings:
 def _translate_expression(expr: str) -> str:
     """Translate KNIME expression to Python code."""
     s = html.unescape(expr or "").strip()
+    # Strip KNIME encoding artifacts (%%00010=newline, %%00009=tab, %%00000=null)
+    s = s.replace("%%00010", " ").replace("%%00009", " ").replace("%%00000", "").strip()
     if not s:
         return ""
 
